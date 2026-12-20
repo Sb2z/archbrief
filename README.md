@@ -154,7 +154,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: Sb2z/archbrief@v0.1.0
+      - uses: Sb2z/archbrief@main   # pin a release tag once one exists
         with:
           output: AGENTS_OVERVIEW.md   # default
           max-lines: "400"             # default
