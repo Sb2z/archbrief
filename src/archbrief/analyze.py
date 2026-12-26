@@ -37,10 +37,16 @@ WEB_FACTORIES = {
 }
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{1,80}$")
 _CREATE_TABLE = re.compile(
-    r"\bCREATE\s+(?:TEMP(?:ORARY)?\s+|VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
-    r"[`\"\[]?(?:[A-Za-z_][A-Za-z0-9_]*[`\"\]]?\.[`\"\[]?)?([A-Za-z_][A-Za-z0-9_]*)",
+    r"\bCREATE\s+(?:TEMP(?:ORARY)?\s+|VIRTUAL\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:[`\"\[]?[A-Za-z_][A-Za-z0-9_]*[`\"\]]?\.)?"
+    r"(?P<quote>[`\"\[]?)(?P<name>[A-Za-z_][A-Za-z0-9_]*)[`\"\]]?"
+    r"\s*(?:\(|AS\b|USING\b|LIKE\b|PARTITION\b)",
     re.I,
 )
+#: never a table name unless quoted: prose such as "CREATE TABLE and (then) ..."
+_SQL_WORDS = {"and", "as", "for", "if", "in", "is", "like", "not", "on", "or", "select", "statement", "with"}
+#: ``except A, B:`` without parentheses (Python 3.14), a syntax error for the older ``ast`` running us
+_BARE_EXCEPT = re.compile(r"^([ \t]*except\*?[ \t]+)([^:()#\n]+,[^:()#\n]+?)([ \t]*:)", re.M)
 _TASK_ROOTS = {
     "celery": "celery",
     "dramatiq": "dramatiq",
@@ -69,7 +75,19 @@ def summarize_doc(doc: str | None, length: int = 160) -> str:
 
 def create_tables(text: str) -> list[str]:
     """Table names created by raw SQL in ``text``."""
-    return _CREATE_TABLE.findall(text)
+    return [
+        m["name"] for m in _CREATE_TABLE.finditer(text) if m["quote"] or m["name"].lower() not in _SQL_WORDS
+    ]
+
+
+def _parse(text: str, path: str) -> ast.Module:
+    try:
+        return ast.parse(text, filename=path)
+    except SyntaxError:
+        fixed = _BARE_EXCEPT.sub(r"\1(\2)\3", text)
+        if fixed == text:
+            raise
+        return ast.parse(fixed, filename=path)
 
 
 @dataclass
@@ -132,6 +150,9 @@ class ModuleInfo:
     #: (parent full name, child full name or dotted reference, prefix) for routers, blueprints and sub CLIs
     mounts: list[tuple[str, str, str]] = field(default_factory=list)
     django_includes: list[tuple[str, str]] = field(default_factory=list)  # (prefix, target module)
+    #: Django REST framework routers mounted in this ``urls`` module: (prefix, router full name)
+    django_routers: list[tuple[str, str]] = field(default_factory=list)
+    unresolved_includes: int = 0  # ``include(...)`` of something only known at run time
     commands: list[Command] = field(default_factory=list)
     cli_objects: dict[str, str] = field(
         default_factory=dict
@@ -140,6 +161,8 @@ class ModuleInfo:
     tasks: list[Task] = field(default_factory=list)
     env_vars: set[str] = field(default_factory=set)
     main_guard: bool = False
+    is_command: bool = False  # defines a Django management ``Command``
+    command_help: str = ""
     error: str | None = None
 
 
@@ -167,6 +190,30 @@ def _strings(n: ast.AST | None) -> list[str]:
     if isinstance(n, ast.List | ast.Tuple | ast.Set):
         return [v for e in n.elts if (v := _str(e))]
     return []
+
+
+def _path_text(n: ast.AST | None, constants: dict[str, str]) -> str | None:
+    """Text of a path or prefix; what is only known at run time becomes ``${expression}``.
+
+    A wrong path is worse than an incomplete one: ``prefix=settings.API_V1_STR`` gives
+    ``${settings.API_V1_STR}`` instead of silently dropping the prefix.
+    """
+    if (text := _str(n)) is not None:
+        return text
+    if isinstance(n, ast.JoinedStr):
+        parts = [_path_text(v.value if isinstance(v, ast.FormattedValue) else v, constants) for v in n.values]
+        return "".join(p if p is not None else "${...}" for p in parts)
+    if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+        left, right = _path_text(n.left, constants), _path_text(n.right, constants)
+        return None if left is None or right is None else left + right
+    if name := _dotted(n) if n is not None else None:
+        return constants.get(name, "${" + name + "}")
+    return None
+
+
+def _regex_path(route: str) -> str:
+    """Django ``re_path`` pattern without its anchors, so that it can be joined to a prefix."""
+    return route.removeprefix("^").removesuffix("$")
 
 
 def _package_of(name: str, is_init: bool) -> str:
@@ -223,6 +270,11 @@ class _Visitor(ast.NodeVisitor):
         self.done: set[int] = set()  # calls already handled (Starlette Mount children, Django include)
         self.is_urls = info.name.rsplit(".", 1)[-1] == "urls"
         self.argparse_root = f"{info.name}:argparse"
+        self.constants: dict[str, str] = {}  # module level ``NAME = "text"``
+        self.url_calls: list[ast.Call] = []  # path() / re_path() / url() calls of a Django urls module
+        self.url_lists: dict[str, list[ast.expr]] = {}  # module level lists of a Django urls module
+        self.drf_routers: set[str] = set()
+        self.class_prefix: list[str | None] = []  # Flask-AppBuilder ``route_base`` / ``resource_name``
 
     # --- helpers ---
     def resolve(self, name: str | None) -> str | None:
@@ -320,6 +372,8 @@ class _Visitor(ast.NodeVisitor):
         doc = summarize_doc(ast.get_docstring(node), 90)
         if call is not None and obj is not None and "." not in obj and self._route(node, call, obj, last):
             return
+        if call is not None and last == "expose" and self.class_prefix and self._expose(node, call):
+            return
         if self._cli(node, call, name, resolved, last, obj, doc):
             return
         self._task(node, call, resolved, last, obj)
@@ -328,8 +382,10 @@ class _Visitor(ast.NodeVisitor):
         if last not in HTTP_METHODS and last not in ("route", "api_route", "websocket_route"):
             return False
         arg = call.args[0] if call.args else (_kw(call, "path") or _kw(call, "rule") or _kw(call, "uri"))
-        path = _str(arg)
-        if path is None or not (path.startswith("/") or (path == "" and obj in self.info.web_objects)):
+        path = _path_text(arg, self.constants)
+        if path is None or not (
+            path.startswith(("/", "${")) or (path == "" and obj in self.info.web_objects)
+        ):
             return False
         if last in HTTP_METHODS:
             methods: tuple[str, ...] = (HTTP_METHODS[last],)
@@ -339,6 +395,16 @@ class _Visitor(ast.NodeVisitor):
             methods = tuple(sorted({m.upper() for m in _strings(_kw(call, "methods"))})) or ("GET",)
         handler = getattr(node, "name", "?")
         self.info.routes.append(Route(methods, path, handler, self.qual(obj), call.lineno))
+        return True
+
+    def _expose(self, node: ast.AST, call: ast.Call) -> bool:
+        """Flask-AppBuilder: ``@expose("/x")`` in a view class with ``route_base`` or ``resource_name``."""
+        path = _path_text(call.args[0] if call.args else _kw(call, "url"), self.constants)
+        base = self.class_prefix[-1]
+        if path is None or base is None:
+            return False
+        methods = tuple(sorted({m.upper() for m in _strings(_kw(call, "methods"))})) or ("GET",)
+        self.info.routes.append(Route(methods, base + path, getattr(node, "name", "?"), "", call.lineno))
         return True
 
     def _cli(
@@ -458,11 +524,25 @@ class _Visitor(ast.NodeVisitor):
             if not isinstance(table, str):
                 table = f"{self._django_app()}_{node.name.lower()}"
             self.info.tables.append(Table(table, "django", node.name, node.lineno))
+        if node.name == "Command":
+            self.info.is_command = True
+            self.info.command_help = _short(attrs.get("help", ""))
         if "BaseSettings" in base_last:
             self._settings(node)
         self.classes.append(node.name)
+        self.class_prefix.append(self._appbuilder_base(attrs))
         self.generic_visit(node)
+        self.class_prefix.pop()
         self.classes.pop()
+
+    def _appbuilder_base(self, attrs: dict[str, str]) -> str | None:
+        if "flask_appbuilder" not in self.roots():
+            return None
+        if "route_base" in attrs:
+            return attrs["route_base"]
+        if "resource_name" in attrs:
+            return f"/api/{attrs.get('version', 'v1')}/{attrs['resource_name']}"
+        return None
 
     def _django_app(self) -> str:
         parts = self.info.name.split(".")
@@ -515,6 +595,10 @@ class _Visitor(ast.NodeVisitor):
             target = node.targets[0]
             if isinstance(target, ast.Name) and isinstance(node.value, ast.Call):
                 self._assign(target.id, node.value)
+            if self.top and isinstance(target, ast.Name):
+                if (text := _str(node.value)) is not None:
+                    self.constants[target.id] = text
+                self.url_lists[target.id] = [node.value]
             label = _dotted(target) or ""
             if isinstance(node.value, ast.Dict) and label.rsplit(".", 1)[-1].lower() in (
                 "beat_schedule",
@@ -524,7 +608,14 @@ class _Visitor(ast.NodeVisitor):
                 self._beat(node.value)
         self.generic_visit(node)
 
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if self.top and isinstance(node.target, ast.Name) and isinstance(node.op, ast.Add):
+            self.url_lists.setdefault(node.target.id, []).append(node.value)
+        self.generic_visit(node)
+
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if self.top and isinstance(node.target, ast.Name) and node.value is not None:
+            self.url_lists[node.target.id] = [node.value]
         if isinstance(node.target, ast.Name) and isinstance(node.value, ast.Call):
             self._assign(node.target.id, node.value)
         self.generic_visit(node)
@@ -546,14 +637,19 @@ class _Visitor(ast.NodeVisitor):
             label = f"{key} ({task})" if task else key
             self.info.tasks.append(Task("celery beat", label, sched, d.lineno))
 
+    def _prefix(self, call: ast.Call) -> str:
+        return _path_text(_kw(call, "prefix") or _kw(call, "url_prefix"), self.constants) or ""
+
     def _assign(self, var: str, call: ast.Call) -> None:
         name = _dotted(call.func) or ""
         resolved = self.resolve(name) or name
         last = name.rsplit(".", 1)[-1]
         if last in WEB_FACTORIES and not resolved.startswith("typer"):
-            prefix = _str(_kw(call, "prefix")) or _str(_kw(call, "url_prefix")) or ""
+            prefix = self._prefix(call)
             self.info.web_objects[var] = (WEB_FACTORIES[last], prefix)
             return
+        if last.endswith("Router") and self.top and not call.args:
+            self.drf_routers.add(var)
         if resolved in ("typer.Typer",) or (last == "Typer" and "typer" in self.roots()):
             self.info.cli_objects[var] = "typer"
             self.info.commands.append(Command("typer", self.qual(var), (), "", call.lineno))
@@ -622,7 +718,7 @@ class _Visitor(ast.NodeVisitor):
         elif receiver and last in ("include_router", "register_blueprint", "add_typer") and node.args:
             child = _dotted(node.args[0])
             if child:
-                prefix = _str(_kw(node, "prefix")) or _str(_kw(node, "url_prefix")) or ""
+                prefix = self._prefix(node)
                 if last == "register_blueprint" and prefix:
                     prefix = "!" + prefix  # Flask: url_prefix given at registration replaces the blueprint's
                 if last == "add_typer":
@@ -645,7 +741,12 @@ class _Visitor(ast.NodeVisitor):
         ):
             self._starlette(node, "")
         elif self.is_urls and last in ("path", "re_path", "url") and node.args:
-            self._django_path(node)
+            self.url_calls.append(node)
+        elif receiver in self.drf_routers and last == "register" and len(node.args) >= 2:
+            if (route := _path_text(node.args[0], self.constants)) is not None:
+                handler = (_dotted(node.args[1]) or "?").rsplit(".", 1)[-1]
+                path = f"/{_regex_path(route)}/".replace("//", "/")
+                self.info.routes.append(Route(("ANY",), path, handler, self.qual(receiver), node.lineno))
         elif last == "Table" and len(node.args) >= 2 and (t := _str(node.args[0])):
             self.info.tables.append(Table(t, "sqlalchemy-core", "", node.lineno))
         self._tasks_call(node, name or "", resolved, last, receiver)
@@ -688,26 +789,88 @@ class _Visitor(ast.NodeVisitor):
             methods = tuple(sorted({m.upper() for m in _strings(_kw(node, "methods"))})) or ("GET",)
         self.info.routes.append(Route(methods, prefix + path, handler, "", node.lineno))
 
-    def _django_path(self, node: ast.Call) -> None:
-        route = _str(node.args[0])
+    def django_urls(self) -> None:
+        """Routes of a Django ``urls`` module, once every list and import of the module is known.
+
+        ``urlpatterns`` is followed through nested ``include([...])`` lists, lists held in a local variable and
+        ``router.urls``. Calls it does not reach (``urlpatterns.append(...)``, a list that another module
+        includes) are then reported without a local prefix.
+        """
+        if not self.is_urls:
+            return
+        for value in self.url_lists.get("urlpatterns", []):
+            self._url_list(value, "", ("urlpatterns",))
+        for call in self.url_calls:
+            if id(call) not in self.done:
+                self._django_path(call, "", ())
+
+    def _url_list(self, node: ast.expr, prefix: str, seen: tuple[str, ...]) -> bool:
+        """Follow a list of URL patterns; ``False`` when it cannot be read statically."""
+        if isinstance(node, ast.List | ast.Tuple):
+            for e in node.elts:
+                if isinstance(e, ast.Starred):
+                    self._url_list(e.value, prefix, seen)
+                elif (
+                    isinstance(e, ast.Call)
+                    and e.args
+                    and (_dotted(e.func) or "").rsplit(".", 1)[-1] in ("path", "re_path", "url")
+                ):
+                    self._django_path(e, prefix, seen)
+            return True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = self._url_list(node.left, prefix, seen)
+            return self._url_list(node.right, prefix, seen) or left
+        if isinstance(node, ast.Call) and (_dotted(node.func) or "").endswith("i18n_patterns"):
+            return self._url_list(ast.List(elts=node.args), prefix, seen)
+        name = _dotted(node)
+        if name is None:
+            return False
+        if name.endswith(".urls") and name.count(".") == 1:
+            router = name.removesuffix(".urls")
+            if router in self.drf_routers or router in self.info.aliases:
+                self.info.django_routers.append((prefix, self.qual(router)))
+                return True
+        if name in self.url_lists and name not in seen:
+            found = [self._url_list(v, prefix, (*seen, name)) for v in self.url_lists[name]]
+            return any(found)
+        return False
+
+    def _django_path(self, node: ast.Call, prefix: str, seen: tuple[str, ...]) -> None:
+        self.done.add(id(node))
+        route = _path_text(node.args[0], self.constants)
+        if isinstance(node.args[0], ast.Call) and node.args[0].args:  # _("translated/path/")
+            route = _str(node.args[0].args[0])
         if route is None:
             return
+        route = prefix + _regex_path(route)
         target = node.args[1] if len(node.args) >= 2 else _kw(node, "view")
         if isinstance(target, ast.Call) and (_dotted(target.func) or "").endswith("include"):
-            self.done.add(id(target))
-            inc = _str(target.args[0]) if target.args else None
-            if inc is None and target.args:
-                arg0 = target.args[0]
-                ref = _dotted(arg0.elts[0]) if isinstance(arg0, ast.Tuple) and arg0.elts else _dotted(arg0)
-                inc = self.resolve(ref) if ref else None
-            if inc:
-                self.info.django_includes.append((route, inc))
+            if target.args:
+                self._django_include(target.args[0], route, seen)
             return
-        if isinstance(target, ast.Call):  # View.as_view()
-            handler = (_dotted(target.func) or "?").removesuffix(".as_view")
+        # decorators around the view: login_required(ensure_csrf_cookie(View.as_view()))
+        while (
+            isinstance(target, ast.Call)
+            and target.args
+            and not (_dotted(target.func) or "").endswith(".as_view")
+        ):
+            target = target.args[0]
+        view = target.func if isinstance(target, ast.Call) else target
+        handler = ((_dotted(view) if view is not None else None) or "?").removesuffix(".as_view")
+        handler = handler if handler.endswith("site.urls") else handler.rsplit(".", 1)[-1]
+        self.info.routes.append(Route(("ANY",), route, handler, "", node.lineno))
+
+    def _django_include(self, arg: ast.expr, prefix: str, seen: tuple[str, ...]) -> None:
+        if isinstance(arg, ast.Tuple) and arg.elts:  # include((patterns, app_name))
+            arg = arg.elts[0]
+        if module := _str(arg):
+            self.info.django_includes.append((prefix, module))
+        elif self._url_list(arg, prefix, seen):
+            return
+        elif (name := _dotted(arg)) and name.partition(".")[0] in self.info.aliases:
+            self.info.django_includes.append((prefix, self.resolve(name) or name))
         else:
-            handler = _dotted(target) if target is not None else "?"
-        self.info.routes.append(Route(("ANY",), route, (handler or "?").rsplit(".", 1)[-1], "", node.lineno))
+            self.info.unresolved_includes += 1
 
     def _tasks_call(self, node: ast.Call, name: str, resolved: str, last: str, receiver: str | None) -> None:
         if last == "add_job" and receiver and (node.args or _kw(node, "func") is not None):
@@ -781,7 +944,7 @@ def analyze_module(text: str, *, name: str, path: str, is_init: bool, is_test: b
     info = ModuleInfo(name=name, path=path, is_init=is_init, is_test=is_test)
     info.loc = count_loc(text)
     try:
-        tree = ast.parse(text, filename=path)
+        tree = _parse(text, path)
     except (SyntaxError, ValueError) as exc:
         info.error = type(exc).__name__
         return info
@@ -792,6 +955,7 @@ def analyze_module(text: str, *, name: str, path: str, is_init: bool, is_test: b
     visitor = _Visitor(info, _package_of(name, is_init))
     try:
         visitor.visit(tree)
+        visitor.django_urls()
     except RecursionError:
         info.error = "RecursionError"
     return info

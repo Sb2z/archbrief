@@ -68,8 +68,8 @@ tasks, environment variable names, the package map and the most imported modules
 | Area | Detected from |
 |---|---|
 | Project summary | `pyproject.toml` (PEP 621 and Poetry), `setup.cfg`, `setup.py` (parsed, not run); module count, lines of code, layout, stack inferred from imports |
-| Entry points | console scripts, `__main__.py`, `if __name__ == "__main__"`; argparse sub-commands (nested), Click groups and commands, Typer apps and `add_typer` sub-apps |
-| Web routes | Flask / Quart / Sanic decorators and `add_url_rule`, blueprints with `url_prefix`; FastAPI `APIRouter(prefix=)` and `include_router(prefix=)` across modules, websockets; Starlette `Route`, `Mount`, `WebSocketRoute`; Django `urls.py` with `path`, `re_path` and `include` chains |
+| Entry points | console scripts, `__main__.py`, `if __name__ == "__main__"`; argparse sub-commands (nested), Click groups and commands, Typer apps and `add_typer` sub-apps; Django `manage.py` commands |
+| Web routes | Flask / Quart / Sanic decorators and `add_url_rule`, blueprints with `url_prefix`; FastAPI `APIRouter(prefix=)` and `include_router(prefix=)` across modules, websockets; Starlette `Route`, `Mount`, `WebSocketRoute`; Django `urls.py` with `path`, `re_path`, `include` chains, nested `include([...])` lists and Django REST framework routers; Flask-AppBuilder `@expose` |
 | Database tables | SQLAlchemy `__tablename__`, `Table("name", ...)`; SQLModel `table=True`; Django models (default `app_model` name, `Meta.db_table`, abstract models skipped); `CREATE TABLE` in `.sql` files and in Python strings |
 | Background work | Celery tasks and `beat_schedule`, Dramatiq actors, Huey tasks and periodic tasks, RQ jobs, Prefect flows and tasks, APScheduler `add_job` and `scheduled_job`, the `schedule` library, GitHub Actions `cron` schedules |
 | Environment | names read through `os.environ[...]`, `os.environ.get`, `os.getenv`, `environ.Env`, python-decouple `config`, pydantic `BaseSettings` fields (with `env_prefix` and aliases), plus `.env.example` templates |
@@ -79,6 +79,29 @@ tasks, environment variable names, the package map and the most imported modules
 Skipped automatically: `.git`, virtual environments (any folder with a `pyvenv.cfg`), `node_modules`, build
 output, caches, and whatever your `.gitignore` files exclude. Test files are counted but kept out of the route,
 table and dependency sections.
+
+## Tried on real repositories
+
+Version 0.2.0 was run on shallow clones of eleven public projects (26 December 2026, 4 CPU cores, Python 3.13).
+All of them were mapped without a crash or an unparsed file.
+
+| Repository (commit) | Modules | Lines of code | Routes found | Overview | Time |
+|---|---:|---:|---:|---:|---:|
+| fastapi/full-stack-fastapi-template (`7578e89`) | 28 | 1,308 | 23 | 7 KB | 0.1 s |
+| pallets/flask (`49943b5`) | 35 | 7,433 | 17 | 5 KB | 0.2 s |
+| encode/starlette (`a82d635`) | 48 | 6,906 | 3 | 4 KB | 0.3 s |
+| healthchecks/healthchecks (`54c16e9`) | 426 | 16,478 | 179 | 16 KB | 0.7 s |
+| paperless-ngx/paperless-ngx (`d29e935`) | 233 | 51,567 | 80 | 21 KB | 1.7 s |
+| simonw/datasette (`fa8ff08`) | 102 | 40,992 | 0 | 10 KB | 1.3 s |
+| mozilla/bedrock (`6708411`) | 353 | 26,908 | 126 | 20 KB | 1.0 s |
+| getsentry/sentry-python (`5b827c4`) | 214 | 41,675 | 0 | 10 KB | 1.5 s |
+| HypothesisWorks/hypothesis (`9047aba`) | 157 | 44,882 | 11 | 12 KB | 1.5 s |
+| netbox-community/netbox (`d0ccb7f`) | 1,089 | 154,311 | 229 | 31 KB | 4.0 s |
+| apache/superset (`1fe2b7a`) | 1,919 | 385,386 | 356 | 29 KB | 13.8 s |
+
+What this table does **not** show: that every route was found, or that an agent spends fewer tokens. Datasette
+registers its routes through its own helper, so none are listed. NetBox builds 275 `include()` calls at run
+time: the overview says so instead of guessing. Measuring the effect on real agent tasks is the next step.
 
 ## Example output
 
@@ -154,7 +177,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: Sb2z/archbrief@main   # pin a release tag once one exists
+      - uses: Sb2z/archbrief@v0.2.0
         with:
           output: AGENTS_OVERVIEW.md   # default
           max-lines: "400"             # default
@@ -169,11 +192,12 @@ committed file is out of date.
 ## Limitations
 
 - Python only. Front-end code, templates and other languages are not mapped.
-- Static analysis sees what is written literally: routes built in loops, prefixes computed at runtime,
-  dynamically registered tasks or plugins, and `getattr`-based dispatch are missed or shown without prefix.
+- Static analysis sees what is written literally: routes built in loops, dynamically registered tasks or
+  plugins, and `getattr`-based dispatch are missed. A prefix known only at run time is shown as an expression,
+  for example `${settings.API_V1_STR}/items/`.
 - Cross-module resolution follows imports by name (for example `app.include_router(users.router)`); unusual
-  indirections are not followed. Django `include()` chains are followed; DRF routers and admin URLs are not
-  expanded.
+  indirections are not followed. Django REST framework routers give one line per registered viewset, not one
+  per action; admin URLs are not expanded.
 - Table names for raw SQL come from `CREATE TABLE` statements; tables created by migrations written in Python
   (Alembic, Django migrations) are not listed from those migrations.
 - The `.gitignore` support is a practical subset (no negation patterns).
