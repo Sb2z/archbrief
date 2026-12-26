@@ -44,7 +44,7 @@ def _package_of(m: ModuleInfo) -> str:
 
 def _packages(ov: Overview) -> list[dict[str, Any]]:
     groups: dict[str, list[ModuleInfo]] = defaultdict(list)
-    for m in ov.code_modules:
+    for m in ov.mapped_modules:
         groups[_package_of(m)].append(m)
     out = []
     for pkg in sorted(groups):
@@ -104,7 +104,7 @@ def _summary(ov: Overview) -> list[str]:
 
 def _entry_points(ov: Overview, cap: int) -> list[str]:
     meta = ov.meta
-    if not (meta.scripts or ov.programs or ov.main_modules):
+    if not (meta.scripts or ov.programs or ov.main_modules or ov.management):
         return ["## Entry points", "", "No console script, CLI or `__main__` module found.", ""]
     lines = ["## Entry points", ""]
     if meta.scripts:
@@ -137,6 +137,12 @@ def _entry_points(ov: Overview, cap: int) -> list[str]:
                 + _more(len(cmds) - shown)
             )
             used += 1
+    if ov.management:
+        lines.append(
+            "- Django commands (`manage.py <name>`): "
+            + ", ".join(f"`{c['command']}`" for c in ov.management[:cap])
+            + _more(len(ov.management) - cap)
+        )
     if ov.main_modules:
         lines.append(
             "- Runnable modules (`python -m`): "
@@ -147,7 +153,7 @@ def _entry_points(ov: Overview, cap: int) -> list[str]:
 
 
 def _routes(ov: Overview, cap: int) -> list[str]:
-    if not ov.routes:
+    if not ov.routes and not ov.unresolved_includes:
         return []
     lines = [
         f"## Web routes ({len(ov.routes)})",
@@ -161,6 +167,11 @@ def _routes(ov: Overview, cap: int) -> list[str]:
         )
     if len(ov.routes) > cap:
         lines += ["", f"(+{len(ov.routes) - cap} more routes)"]
+    if ov.unresolved_includes:
+        lines += [
+            "",
+            f"{_plural(ov.unresolved_includes, 'include() call')} built at run time: routes not listed.",
+        ]
     return [*lines, ""]
 
 
@@ -212,7 +223,7 @@ def _dependencies(ov: Overview, cap: int) -> list[str]:
         lines.append("")
         lines += [f"- `{k}`: imported by {_plural(n, 'module')}" for n, k in hot]
         lines.append("")
-    big = sorted((m for m in code if m.loc > 0), key=lambda m: (-m.loc, m.name))[: min(cap, 8)]
+    big = sorted((m for m in ov.mapped_modules if m.loc > 0), key=lambda m: (-m.loc, m.name))[: min(cap, 8)]
     if big:
         lines.append("Largest modules: " + ", ".join(f"`{m.name}` ({m.loc})" for m in big) + ".")
         lines.append("")
@@ -315,6 +326,15 @@ def render_markdown(
         *_tasks(ov, int(30 * scale)),
         *_env(ov, int(40 * scale)),
     ]
+    if ov.migrations:
+        shown = list(ov.migrations.items())[:12]
+        body += [
+            f"Migrations (left out of the package map, {sum(ov.migrations.values())} modules): "
+            + ", ".join(f"`{d}/` ({n})" for d, n in shown)
+            + _more(len(ov.migrations) - len(shown))
+            + ".",
+            "",
+        ]
     tail = [*_dependencies(ov, int(10 * scale) or 3), *_checks(ov)]
     end = snippet(output_name)
     budget = max_lines - len(header) - len(body) - len(tail) - len(end)
@@ -344,8 +364,11 @@ def render_json(ov: Overview) -> str:
             "console_scripts": dict(sorted(meta.scripts.items())),
             "programs": ov.programs,
             "runnable_modules": ov.main_modules,
+            "django_commands": ov.management,
         },
         "routes": ov.routes,
+        "unresolved_includes": ov.unresolved_includes,
+        "migrations": ov.migrations,
         "tables": ov.tables,
         "tasks": ov.tasks,
         "env_vars": ov.env_vars,

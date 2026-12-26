@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "archbrief"
-version = "0.1.0"
+version = "0.2.0"
 description = "Generate an architecture overview of any Python repository, so AI coding agents start with a map."
 readme = "README.md"
 requires-python = ">=3.10"

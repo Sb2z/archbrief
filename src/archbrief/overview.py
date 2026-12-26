@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from archbrief.analyze import ModuleInfo, analyze_module, create_tables
+from archbrief.analyze import ModuleInfo, Route, analyze_module, create_tables
 from archbrief.project import ProjectMeta, read_meta
 from archbrief.safety import redact
 from archbrief.scan import module_name, scan
@@ -73,6 +73,9 @@ class Overview:
     routes: list[dict[str, Any]] = field(default_factory=list)
     programs: list[dict[str, Any]] = field(default_factory=list)
     main_modules: list[str] = field(default_factory=list)
+    management: list[dict[str, str]] = field(default_factory=list)  # Django ``manage.py`` commands
+    migrations: dict[str, int] = field(default_factory=dict)  # migration folder -> number of modules
+    unresolved_includes: int = 0
     tables: list[dict[str, Any]] = field(default_factory=list)
     tasks: list[dict[str, Any]] = field(default_factory=list)
     env_vars: dict[str, list[str]] = field(default_factory=dict)
@@ -88,6 +91,20 @@ class Overview:
     @property
     def code_modules(self) -> list[ModuleInfo]:
         return [m for m in self.modules if not m.is_test]
+
+    @property
+    def mapped_modules(self) -> list[ModuleInfo]:
+        """Code modules without the migrations, which would drown the package map."""
+        return [m for m in self.code_modules if _migration_dir(m.path) is None]
+
+
+def _migration_dir(rel: str) -> str | None:
+    """Folder of a Django or Alembic migration, ``None`` for any other module."""
+    folder, _, name = rel.rpartition("/")
+    last = folder.rsplit("/", 1)[-1]
+    if last == "migrations" or (last == "versions" and name != "__init__.py"):
+        return folder
+    return None
 
 
 def _is_test(rel: str) -> bool:
@@ -210,25 +227,40 @@ def _routes(ov: Overview) -> None:
         parent, prefix = included[mod].split("|", 1)
         return django_prefix(parent, depth + 1) + prefix
 
+    def add(m: ModuleInfo, r: Route, path: str) -> None:
+        path = re.sub(r"/{2,}", "/", path) or "/"
+        ov.routes.append(
+            {
+                "methods": list(r.methods),
+                "path": redact(path),
+                "handler": r.handler,
+                "module": m.name,
+                "line": r.line,
+            }
+        )
+
+    # Django REST framework: router -> prefixes it is mounted under
+    routers: dict[str, list[str]] = defaultdict(list)
+    for m in ov.code_modules:
+        ov.unresolved_includes += m.unresolved_includes
+        for prefix, router in m.django_routers:
+            routers[router].append("/" + django_prefix(m.name) + prefix)
+
     for m in ov.code_modules:
         for r in m.routes:
+            if r.owner in routers:
+                for mount in routers[r.owner]:
+                    add(m, r, mount + r.path)
+                continue
             if r.owner:
                 path = _mount_prefix(r.owner, own, parents, "/") + r.path
             elif r.methods == ("ANY",):
-                path = "/" + django_prefix(m.name) + r.path.lstrip("^").rstrip("$")
+                path = "/" + django_prefix(m.name) + r.path
             else:
                 path = r.path
-            path = re.sub(r"/{2,}", "/", path) or "/"
-            ov.routes.append(
-                {
-                    "methods": list(r.methods),
-                    "path": redact(path),
-                    "handler": r.handler,
-                    "module": m.name,
-                    "line": r.line,
-                }
-            )
-    ov.routes.sort(key=lambda r: (r["path"], r["methods"], r["module"], r["handler"]))
+            add(m, r, path)
+    uniq = {(r["path"], *r["methods"], r["module"], r["handler"], r["line"]): r for r in ov.routes}
+    ov.routes = sorted(uniq.values(), key=lambda r: (r["path"], r["methods"], r["module"], r["handler"]))
 
 
 def _programs(ov: Overview) -> None:
@@ -286,6 +318,19 @@ def _programs(ov: Overview) -> None:
             if m.main_guard or m.name.endswith(".__main__") or m.name == "__main__"
         }
     )
+
+
+def _django_project(ov: Overview) -> None:
+    for m in ov.code_modules:
+        parent, _, command = m.name.rpartition(".")
+        if parent.endswith("management.commands") and not command.startswith("_") and m.is_command:
+            ov.management.append(
+                {"command": command, "module": m.name, "help": redact(m.command_help or m.doc)}
+            )
+        if (folder := _migration_dir(m.path)) is not None and not m.is_init:
+            ov.migrations[folder] = ov.migrations.get(folder, 0) + 1
+    ov.management.sort(key=lambda c: (c["command"], c["module"]))
+    ov.migrations = dict(sorted(ov.migrations.items()))
 
 
 def _tables(ov: Overview, root: Path, sql_files: list[str]) -> None:
@@ -409,6 +454,7 @@ def build_overview(path: Path) -> Overview:
     ov.frameworks = sorted({label for key, label in FRAMEWORKS.items() if key in roots and key != "pytest"})
     _routes(ov)
     _programs(ov)
+    _django_project(ov)
     _tables(ov, root, files.sql)
     _tasks(ov, root, files.workflows)
     _env(ov, root, files.env_examples)
